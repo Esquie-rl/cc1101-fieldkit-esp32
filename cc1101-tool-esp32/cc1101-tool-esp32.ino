@@ -4,26 +4,28 @@
 // on selected radio channel, modulation, ..
 //
 // (C) Adam Loboda '2023 , adam.loboda@wp.pl
-//  
+//
 // based on great SmartRC library by Little_S@tan
-// Please download ZIP from 
+// Please download ZIP from
 // https://github.com/LSatan/SmartRC-CC1101-Driver-Lib
 // and attach it as ZIP library for Arduino
 //
 // Also uses Arduino Command Line interpreter by Edgar Bonet
 // from https://gist.github.com/edgar-bonet/607b387260388be77e96
 //
-// This code will ONLY work with ESP8266 board
+// ESP32 DevKit / WROOM port of the current Cypher firmware.
 //
 
-#include <ELECHOUSE_CC1101_SRC_DRV.h>
+#include "src/ELECHOUSE_CC1101_SRC_DRV.h"
 #include <EEPROM.h>
-#include <ESP8266WiFi.h>
-#include <ESP8266WebServer.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 #define CCBUFFERSIZE 64
 #define RECORDINGBUFFERSIZE 4096   // Buffer for recording the frames
-#define EPROMSIZE 4096              // Size of EEPROM in your Arduino chip. For  ESP8266 size is 4096
+#define EPROMSIZE 4096              // ESP32 EEPROM emulation in flash (save/load use all 4096 bytes)
 #define BUF_LENGTH 128             // Buffer for the incoming command.
 
 // named constants (replacing magic numbers scattered through the code)
@@ -35,12 +37,12 @@
 
 // ---- WiFi Access Point configuration (edit to taste) ----
 #define AP_SSID     "cc1101"
-#define AP_PASSWORD "cc1101"          // >= 8 chars for WPA2; "" for an open AP
+#define AP_PASSWORD "cc1101-esp32"    // change before field use; >= 8 chars for WPA2
 IPAddress apIP(192, 168, 1, 100);
-IPAddress apGateway(192, 168, 1, 1);
+IPAddress apGateway(192, 168, 1, 100);
 IPAddress apSubnet(255, 255, 255, 0);
 
-ESP8266WebServer server(80);
+WebServer server(80);
 
 // Command output target. Defaults to Serial; temporarily repointed at a
 // String sink while a command runs from the web (/cmd).
@@ -50,20 +52,20 @@ Print* out = &Serial;
 float currentFreq = 433.92;
 float currentRxBw = 812.50;
 
-// defining PINs set for ESP8266 - WEMOS D1 MINI module
-byte sck = 14;     // GPIO 14
-byte miso = 12;  // GPIO 12
-byte mosi = 13;  // GPIO 13
-byte ss = 15;      // GPIO 15
-int gdo0 = 5;     // GPIO 5
-int gdo2 = 4;     // GPIO 4
+// ESP32 DevKit / WROOM VSPI. GDO pins avoid boot strapping pins.
+byte sck = 18;
+byte miso = 19;
+byte mosi = 23;
+byte ss = 5;
+int gdo0 = 27;
+int gdo2 = 26;
 
 
 // position in big recording buffer
-int bigrecordingbufferpos = 0; 
+int bigrecordingbufferpos = 0;
 
 // number of frames in big recording buffer
-int framesinbigrecordingbuffer = 0; 
+int framesinbigrecordingbuffer = 0;
 
 // CLI activity: exactly one mode active at a time.
 enum Mode { MODE_IDLE, MODE_RX, MODE_JAM, MODE_REC, MODE_CHAT, MODE_SCAN, MODE_SNIFF, MODE_BRUTE, MODE_RECRAW, MODE_PLAYRAW };
@@ -88,10 +90,9 @@ int recrawInterval = 0;          // microseconds per sample while MODE_RECRAW ca
 bool recrawWaiting = false;      // true while armed and waiting for the RF line to go high
 int playrawInterval = 0;         // microseconds per sample while MODE_PLAYRAW replays
 // Watchdog-safe caps for RAW per-sample intervals. Every RAW path clamps to one of these so a
-// single delayMicroseconds() can never overrun the ESP8266 watchdog. RECRAW/PLAYRAW run as one
-// continuous block, so their cap keeps 4096 B x 8 bits under the hardware WDT (150 us ~= 4.9 s).
-// RXRAW/BRUTE return to loop() between chunks, so they tolerate a looser cap. Tuned on-device.
-#define RAW_MAX_INTERVAL        150
+// Keep each full-buffer RAW operation bounded to roughly 3.3 s of sample delays.
+// GPIO overhead adds to this duration; ESP32 hardware timing still needs on-device verification.
+#define RAW_MAX_INTERVAL        100
 #define RAW_CHUNK_MAX_INTERVAL  1000
 
 // brute mode state (a batch of codes serviced per loop pass)
@@ -166,6 +167,12 @@ static void setupWebServer(void);
 static void handleRoot(void);
 static void handleCmd(void);
 static void handleStatus(void);
+static void feedWatchdog(void);
+static bool loopTaskWatched = false;
+
+static void feedWatchdog(void) {
+    if (loopTaskWatched) esp_task_wdt_reset();
+}
 
 
 // convert bytes in table to string with hex numbers
@@ -176,14 +183,14 @@ void asciitohex(byte *ascii_ptr, byte *hex_ptr,int len)
     {
       // high byte first
       j = ascii_ptr[i] / 16;
-      if (j>9) 
+      if (j>9)
          { k = j - 10 + 65; }
-      else 
+      else
          { k = j + 48; }
       hex_ptr[2*i] = k ;
       // low byte second
       j = ascii_ptr[i] % 16;
-      if (j>9) 
+      if (j>9)
          { k = j - 10 + 65; }
       else
          { k = j + 48; }
@@ -221,7 +228,7 @@ static void cc1101initialize(void)
      ELECHOUSE_cc1101.setSpiPin(sck, miso, mosi, ss);
      ELECHOUSE_cc1101.setGDO(gdo0, gdo2);
 
-    // Main part to tune CC1101 with proper frequency, modulation and encoding    
+    // Main part to tune CC1101 with proper frequency, modulation and encoding
     ELECHOUSE_cc1101.Init();                // must be set to initialize the cc1101!
     ELECHOUSE_cc1101.setGDO0(gdo0);         // set lib internal gdo pin (gdo0). Gdo2 not use for this example.
     ELECHOUSE_cc1101.setCCMode(1);          // set config for internal transmission mode. value 0 is for RAW recording/replaying
@@ -349,7 +356,7 @@ static void dumpBufferHex(int start, int count)
        {
          asciitohex(&bigrecordingbuffer[i], textbuffer, HEXDUMP_CHUNK);
          out->print((char *)textbuffer);
-         ESP.wdtFeed();
+         feedWatchdog();
          yield();
        }
 }
@@ -383,7 +390,7 @@ static bool waitForRadioState(byte wanted, unsigned long timeoutMs)
     unsigned long started = millis();
     while (millis() - started < timeoutMs) {
         if (readRadioState() == wanted) return true;
-        ESP.wdtFeed();
+        feedWatchdog();
         delay(1);
     }
     return false;
@@ -530,8 +537,8 @@ static bool applyRadioProfile(float mhz, int mod, float drate, float dev, float 
 // Execute a complete CC1101 command.
 
 static void exec(char *cmdline)
-{ 
-        
+{
+
     char *command = strsep(&cmdline, " ");
     int setting, setting2, len;
     float settingf1;
@@ -555,11 +562,11 @@ static void exec(char *cmdline)
     }
 
   // identification of the command & actions
-      
+
     if (strcmp_P(command, PSTR("help")) == 0) {
         out->println(F(
           "\r\n+------------------------------------------------------+\r\n"
-          "| CYPHER CC1101 FIELD CONSOLE - COMMAND MAP           |\r\n"
+          "| CC1101 FIELDKIT ESP32 - COMMAND MAP                 |\r\n"
           "+------------------------------------------------------+\r\n"
           "\r\n  LIVE RADIO\r\n"
           "  rx                         packet monitor on/off\r\n"
@@ -573,7 +580,7 @@ static void exec(char *cmdline)
           "  chat                       serial-over-RF chat mode\r\n"
           "  x                          stop active mode\r\n"
          ));
-          yield();       
+          yield();
         out->println(F(
           "  PACKETS + BUFFER\r\n"
           "  tx <hex>                   transmit up to 60 bytes\r\n"
@@ -671,7 +678,7 @@ static void exec(char *cmdline)
             }
         }
 
-    // Handling SETMODULATION command 
+    // Handling SETMODULATION command
     } else if (strcmp_P(command, PSTR("setmodulation")) == 0) {
         setting = atoi(cmdline);
         if (setting >= 0 && setting <= 4) {
@@ -684,11 +691,11 @@ static void exec(char *cmdline)
         else if (setting == 1) { out->print(F("GFSK")); }
         else if (setting == 2) { out->print(F("ASK/OOK")); }
         else if (setting == 3) { out->print(F("4-FSK")); }
-        else if (setting == 4) { out->print(F("MSK")); };  
+        else if (setting == 4) { out->print(F("MSK")); };
         out->print(F(" \r\n"));
         yield();
 
-    // Handling SETMHZ command 
+    // Handling SETMHZ command
     } else if (strcmp_P(command, PSTR("setmhz")) == 0) {
         settingf1 = atof(cmdline);
         if (supportedFrequency(settingf1)) ELECHOUSE_cc1101.setMHZ(settingf1);
@@ -697,8 +704,8 @@ static void exec(char *cmdline)
         out->print(settingf1);
         out->print(F(" MHz\r\n"));
         yield();
-        
-    // Handling SETDEVIATION command 
+
+    // Handling SETDEVIATION command
     } else if (strcmp_P(command, PSTR("setdeviation")) == 0) {
         settingf1 = atof(cmdline);
         if (settingf1 >= 1.586914f && settingf1 <= 380.859375f)
@@ -706,28 +713,28 @@ static void exec(char *cmdline)
         else out->print(F("[ERROR] deviation must be 1.586914..380.859375 kHz\r\n"));
         out->print(F("\r\nDeviation: "));
         out->print(settingf1);
-        out->print(F(" KHz\r\n"));        
+        out->print(F(" KHz\r\n"));
         yield();
 
-    // Handling SETCHANNEL command       
+    // Handling SETCHANNEL command
     } else if (strcmp_P(command, PSTR("setchannel")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setChannel(setting);
         out->print(F("\r\nChannel:"));
         out->print(setting);
-        out->print(F("\r\n"));        
+        out->print(F("\r\n"));
         yield();
 
-    // Handling SETCHSP command 
+    // Handling SETCHSP command
     } else if (strcmp_P(command, PSTR("setchsp")) == 0) {
         settingf1 = atof(cmdline);
         ELECHOUSE_cc1101.setChsp(settingf1);
         out->print(F("\r\nChann spacing: "));
         out->print(settingf1);
-        out->print(F(" kHz\r\n"));  
+        out->print(F(" kHz\r\n"));
         yield();
 
-    // Handling SETRXBW command         
+    // Handling SETRXBW command
     } else if (strcmp_P(command, PSTR("setrxbw")) == 0) {
         settingf1 = atof(cmdline);
         if (settingf1 >= 58.0357f && settingf1 <= 812.5f) {
@@ -736,10 +743,10 @@ static void exec(char *cmdline)
         } else out->print(F("[ERROR] RX bandwidth must be 58.0357..812.5 kHz\r\n"));
         out->print(F("\r\nRX bandwidth: "));
         out->print(settingf1);
-        out->print(F(" kHz \r\n"));  
+        out->print(F(" kHz \r\n"));
         yield();
 
-    // Handling SETDRATE command         
+    // Handling SETDRATE command
     } else if (strcmp_P(command, PSTR("setdrate")) == 0) {
         settingf1 = atof(cmdline);
         if (settingf1 >= 0.0247955f && settingf1 <= 1621.83f)
@@ -747,20 +754,20 @@ static void exec(char *cmdline)
         else out->print(F("[ERROR] data rate must be 0.0247955..1621.83 kBaud\r\n"));
         out->print(F("\r\nDatarate: "));
         out->print(settingf1);
-        out->print(F(" kbaud\r\n"));  
+        out->print(F(" kbaud\r\n"));
         yield();
 
-    // Handling SETPA command         
+    // Handling SETPA command
     } else if (strcmp_P(command, PSTR("setpa")) == 0) {
         setting = atoi(cmdline);
         if (supportedPa(setting)) ELECHOUSE_cc1101.setPA(setting);
         else out->print(F("[ERROR] unsupported dBm value\r\n"));
         out->print(F("\r\nTX PWR: "));
         out->print(setting);
-        out->print(F(" dBm\r\n"));  
+        out->print(F(" dBm\r\n"));
         yield();
-        
-    // Handling SETSYNCMODE command         
+
+    // Handling SETSYNCMODE command
     } else if (strcmp_P(command, PSTR("setsyncmode")) == 0) {
         int setting = atoi(cmdline);
         ELECHOUSE_cc1101.setSyncMode(setting);
@@ -773,10 +780,10 @@ static void exec(char *cmdline)
         else if (setting == 5) { out->print(F("15/16 + carrier-sense")); }
         else if (setting == 6) { out->print(F("16/16 + carrier-sense")); }
         else if (setting == 7) { out->print(F("30/32 + carrier-sense")); };
-        out->print(F("\r\n"));  
+        out->print(F("\r\n"));
         yield();
-        
-    // Handling SETSYNCWORD command         
+
+    // Handling SETSYNCWORD command
     } else if (strcmp_P(command, PSTR("setsyncword")) == 0) {
         setting = atoi(strsep(&cmdline, " "));
         setting2 = atoi(cmdline);
@@ -789,8 +796,8 @@ static void exec(char *cmdline)
         out->print(setting);
         out->print(F("\r\n"));
         yield();
-    
-    // Handling SETADRCHK command         
+
+    // Handling SETADRCHK command
     } else if (strcmp_P(command, PSTR("setadrchk")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setAdrChk(setting);
@@ -799,29 +806,29 @@ static void exec(char *cmdline)
         else if (setting == 1) { out->print(F("Adr chk, no bcast")); }
         else if (setting == 2) { out->print(F("Adr chk and 0 bcast")); }
         else if (setting == 3) { out->print(F("Adr chk and 0 and FF bcast")); };
-        out->print(F("\r\n"));  
+        out->print(F("\r\n"));
         yield();
-        
-    // Handling SETADDR command         
+
+    // Handling SETADDR command
     } else if (strcmp_P(command, PSTR("setaddr")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setAddr(setting);
         out->print(F("\r\nAddress: "));
         out->print(setting);
-        out->print(F("\r\n"));  
+        out->print(F("\r\n"));
         yield();
 
-    // Handling SETWHITEDATA command         
+    // Handling SETWHITEDATA command
     } else if (strcmp_P(command, PSTR("setwhitedata")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setWhiteData(setting);
         out->print(F("\r\nWhitening "));
         if (setting == 0) { out->print(F("OFF")); }
         else if (setting == 1) { out->print(F("ON")); }
-        out->print(F("\r\n"));  
+        out->print(F("\r\n"));
         yield();
-        
-    // Handling SETPKTFORMAT command         
+
+    // Handling SETPKTFORMAT command
     } else if (strcmp_P(command, PSTR("setpktformat")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setPktFormat(setting);
@@ -830,10 +837,10 @@ static void exec(char *cmdline)
         else if (setting == 1) { out->print(F("Synchronous serial mode")); }
         else if (setting == 2) { out->print(F("Random TX mode")); }
         else if (setting == 3) { out->print(F("Asynchronous serial mode")); };
-        out->print(F("\r\n"));  
+        out->print(F("\r\n"));
         yield();
-  
-    // Handling SETLENGTHCONFIG command         
+
+    // Handling SETLENGTHCONFIG command
     } else if (strcmp_P(command, PSTR("setlengthconfig")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setLengthConfig(setting);
@@ -842,105 +849,105 @@ static void exec(char *cmdline)
         else if (setting == 1) { out->print(F("Variable")); }
         else if (setting == 2) { out->print(F("Infinite")); }
         else if (setting == 3) { out->print(F("Reserved")); };
-        out->print(F("\r\n"));  
-  
-    // Handling SETPACKETLENGTH command         
+        out->print(F("\r\n"));
+
+    // Handling SETPACKETLENGTH command
     } else if (strcmp_P(command, PSTR("setpacketlength")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setPacketLength(setting);
         out->print(F("\r\nPkt length: "));
         out->print(setting);
-        out->print(F(" bytes\r\n"));  
+        out->print(F(" bytes\r\n"));
         yield();
-        
-    // Handling SETCRC command         
+
+    // Handling SETCRC command
     } else if (strcmp_P(command, PSTR("setcrc")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setCrc(setting);
         out->print(F("\r\nCRC checking: "));
         if (setting == 0) { out->print(F("Disabled")); }
         else if (setting == 1) { out->print(F("Enabled")); };
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
-        
-    // Handling SETCRCAF command         
+
+    // Handling SETCRCAF command
     } else if (strcmp_P(command, PSTR("setcrcaf")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setCRC_AF(setting);
         out->print(F("\r\nCRC Autoflush: "));
         if (setting == 0) { out->print(F("Disabled")); }
         else if (setting == 1) { out->print(F("Enabled")); };
-         out->print(F("\r\n")); 
-        
-    // Handling SETDCFILTEROFF command         
+         out->print(F("\r\n"));
+
+    // Handling SETDCFILTEROFF command
      } else if (strcmp_P(command, PSTR("setdcfilteroff")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setDcFilterOff(setting);
         out->print(F("\r\nDC filter: "));
         if (setting == 0) { out->print(F("Enabled")); }
         else if (setting == 1) { out->print(F("Disabled")); };
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
 
-    // Handling SETMANCHESTER command         
+    // Handling SETMANCHESTER command
      } else if (strcmp_P(command, PSTR("setmanchester")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setManchester(setting);
         out->print(F("\r\nManchester coding: "));
         if (setting == 0) { out->print(F("Disabled")); }
         else if (setting == 1) { out->print(F("Enabled")); };
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
 
-    // Handling SETFEC command         
+    // Handling SETFEC command
      } else if (strcmp_P(command, PSTR("setfec")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setFEC(setting);
         out->print(F("\r\nForward Error Correction: "));
         if (setting == 0) { out->print(F("Disabled")); }
         else if (setting == 1) { out->print(F("Enabled")); };
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
-        
-    // Handling SETPRE command         
+
+    // Handling SETPRE command
      } else if (strcmp_P(command, PSTR("setpre")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setPRE(setting);
         out->print(F("\r\nMinimum preamble bytes:"));
         out->print(setting);
-        out->print(F(" means 0 = 2 bytes, 1 = 3b, 2 = 4b, 3 = 6b, 4 = 8b, 5 = 12b, 6 = 16b, 7 = 24 bytes\r\n")); 
-        out->print(F("\r\n")); 
+        out->print(F(" means 0 = 2 bytes, 1 = 3b, 2 = 4b, 3 = 6b, 4 = 8b, 5 = 12b, 6 = 16b, 7 = 24 bytes\r\n"));
+        out->print(F("\r\n"));
         yield();
 
-  
-    // Handling SETPQT command         
+
+    // Handling SETPQT command
       } else if (strcmp_P(command, PSTR("setpqt")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setPQT(setting);
         out->print(F("\r\nPQT: "));
         out->print(setting);
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
 
-    // Handling SETAPPENDSTATUS command         
+    // Handling SETAPPENDSTATUS command
        } else if (strcmp_P(command, PSTR("setappendstatus")) == 0) {
         setting = atoi(cmdline);
         ELECHOUSE_cc1101.setAppendStatus(setting);
         out->print(F("\r\nStatus bytes appending: "));
         if (setting == 0) { out->print(F("Enabled")); }
         else if (setting == 1) { out->print(F("Disabled")); };
-        out->print(F("\r\n")); 
+        out->print(F("\r\n"));
         yield();
 
-    // Handling GETRSSI command         
+    // Handling GETRSSI command
       } else if (strcmp_P(command, PSTR("getrssi")) == 0) {
         //Rssi Level in dBm
         out->print(F("Rssi: "));
         out->println(ELECHOUSE_cc1101.getRssi());
         //Link Quality Indicator
         out->print(F(" LQI: "));
-        out->println(ELECHOUSE_cc1101.getLqi());        
-        out->print(F("\r\n")); 
+        out->println(ELECHOUSE_cc1101.getLqi());
+        out->print(F("\r\n"));
         yield();
 
 
@@ -972,10 +979,10 @@ static void exec(char *cmdline)
 
     // handling SAVE command
     } else if (strcmp_P(command, PSTR("save")) == 0) {
-        //start saving recording buffer content into EEPROM non-volatile memory 
+        //start saving recording buffer content into EEPROM non-volatile memory
         out->print(F("\r\nSaving recording buffer content into the non-volatile memory...\r\n"));
-        
-        for (setting=0; setting<EPROMSIZE ; setting++)  
+
+        for (setting=0; setting<EPROMSIZE ; setting++)
            {  // copying byte after byte from SRAM to EEPROM
             EEPROM.write(setting, bigrecordingbuffer[setting] );
            };
@@ -984,15 +991,15 @@ static void exec(char *cmdline)
         // print confirmation
         out->print(F("\r\nSaving complete.\r\n\r\n"));
         yield();
-        
-                 
+
+
     // handling LOAD command
     } else if (strcmp_P(command, PSTR("load")) == 0) {
         // flush the recording buffer and rewind its pointers first
         zeroRecordingBuffer();
         //start loading EEPROM non-volatile memory content into recording buffer
         out->print(F("\r\nLoading content from the non-volatile memory into the recording buffer...\r\n"));
-        
+
         for (setting=0; setting<EPROMSIZE ; setting++)
            { // copying byte after byte from EEPROM to SRAM
             bigrecordingbuffer[setting] = EEPROM.read(setting);
@@ -1010,10 +1017,10 @@ static void exec(char *cmdline)
            }
         out->print(F("\r\nLoading complete. Enter 'show' or 'showraw' to see the buffer content.\r\n\r\n"));
         yield();
-                  
 
 
-    // Handling RX command         
+
+    // Handling RX command
        } else if (strcmp_P(command, PSTR("rx")) == 0) {
         if (activeMode == MODE_RX) {
             stopActiveMode();
@@ -1041,7 +1048,7 @@ static void exec(char *cmdline)
             out->print(F("\r\n[JAM] active | random 60-byte frames | stop with x or jam\r\n"));
         }
         yield();
-    
+
     // handling BRUTE command
     } else if (strcmp_P(command, PSTR("brute")) == 0) {
         bruteInterval = clampRawInterval(atoi(strsep(&cmdline, " ")), RAW_CHUNK_MAX_INTERVAL, "BRUTE");
@@ -1142,17 +1149,17 @@ static void exec(char *cmdline)
        dumpBufferHex(0, RECORDINGBUFFERSIZE);
        out->print(F("\r\n\r\n"));
        // feed the watchdog
-       ESP.wdtFeed();
+       feedWatchdog();
        // needed for ESP8266
        yield();
-      
+
 
 
     // handling SHOWBIT command
     } else if (strcmp_P(command, PSTR("showbit")) == 0) {
     // show the content of recorded RAW signal as hex numbers
        out->print(F("\r\nRecorded RAW data as bit stream:\r\n"));
-       for (int i = 0; i < RECORDINGBUFFERSIZE ; i = i + 32)  
+       for (int i = 0; i < RECORDINGBUFFERSIZE ; i = i + 32)
            {        // first convert to hex numbers
                     asciitohex((byte *)&bigrecordingbuffer[i], (byte *)textbuffer,  32);
                     // now decode as binary and print
@@ -1164,11 +1171,11 @@ static void exec(char *cmdline)
                               case '0':
                               out->print(F("____"));
                               break;
-   
+
                               case '1':
                               out->print(F("___-"));
                               break;
-   
+
                               case '2':
                               out->print(F("__-_"));
                               break;
@@ -1224,20 +1231,20 @@ static void exec(char *cmdline)
                               case 'F':
                               out->print(F("----"));
                               break;
-                              
+
                               }; // end of switch
-                              
+
                         }; // end of for
               // feed the watchdog
-              ESP.wdtFeed();
-              // needed for ESP8266   
-              yield();      
-   
+              feedWatchdog();
+              // needed for ESP8266
+              yield();
+
               } // end of for
               out->print(F("\r\n\r\n"));
 
 
-    // Handling ADDRAW command         
+    // Handling ADDRAW command
        } else if (strcmp_P(command, PSTR("addraw")) == 0) {
         // getting hex numbers - the content of the  frame
         // convert hex array to set of bytes
@@ -1248,21 +1255,21 @@ static void exec(char *cmdline)
                      { // copy current frame and increase pointer for next frames
                       memcpy(&bigrecordingbuffer[bigrecordingbufferpos], &textbuffer, len );
                       // increase position in big recording buffer for next frame
-                      bigrecordingbufferpos = bigrecordingbufferpos + len; 
+                      bigrecordingbufferpos = bigrecordingbufferpos + len;
                       out->print(F("\r\nChunk added to recording buffer\r\n\r\n"));
-                    }   
-               else                  
-                   {   
+                    }
+               else
+                   {
                      out->print(F("\r\nBuffer is full. The frame does not fit.\r\n "));
                    };
-        }  
+        }
         else { out->print(F("Wrong parameters.\r\n")); };
-        // needed for ESP8266   
-        yield();      
+        // needed for ESP8266
+        yield();
 
 
-        
-    // Handling REC command         
+
+    // Handling REC command
     } else if (strcmp_P(command, PSTR("rec")) == 0) {
         if (activeMode == MODE_REC) {
             stopActiveMode();
@@ -1274,9 +1281,9 @@ static void exec(char *cmdline)
             out->print(F("\r\n[REC] packet recording active | buffer 0/4096 bytes | stop with x or rec\r\n"));
         }
         yield();
- 
 
-    // Handling PLAY command         
+
+    // Handling PLAY command
        } else if (strcmp_P(command, PSTR("play")) == 0) {
         setting = atoi(strsep(&cmdline, " "));
         // if number of played frames is 0 it means play all frames
@@ -1289,14 +1296,14 @@ static void exec(char *cmdline)
           {
 
             // start reading and sending frames from the buffer : FIFO
-            for (int i=1; i<=framesinbigrecordingbuffer ; i++)  
-               { 
+            for (int i=1; i<=framesinbigrecordingbuffer ; i++)
+               {
                  // read length of the recorded frame first from the buffer
                  len = bigrecordingbuffer[bigrecordingbufferpos];
                  if ( ((len<=60) and (len>0)) and ((i == setting) or (setting == 0))  )
-                 { 
+                 {
                     // take next frame from the buffer  for replay
-                    memcpy(ccsendingbuffer, &bigrecordingbuffer[bigrecordingbufferpos + 1], len );      
+                    memcpy(ccsendingbuffer, &bigrecordingbuffer[bigrecordingbufferpos + 1], len );
                     // send these data to radio over CC1101
                     ELECHOUSE_cc1101.SendData(ccsendingbuffer, (byte)len);
                  };
@@ -1304,21 +1311,21 @@ static void exec(char *cmdline)
                   bigrecordingbufferpos = bigrecordingbufferpos + 1 + len;
                   if ( bigrecordingbufferpos > RECORDINGBUFFERSIZE) break;
                   // feed the watchdog per frame (a big replay must not starve it)
-                  ESP.wdtFeed();
+                  feedWatchdog();
                   // needed for ESP8266
                   yield();
                };
 
              }; // end of IF framesinrecordingbuffer
-        
+
           // rewind buffer position
           bigrecordingbufferpos = 0;
-          out->print(F("Done.\r\n"));       
+          out->print(F("Done.\r\n"));
         }
          else { out->print(F("Wrong parameters.\r\n")); };
 
 
-    // Handling ADD command         
+    // Handling ADD command
        } else if (strcmp_P(command, PSTR("add")) == 0) {
         // getting hex numbers - the content of the  frame
         // convert hex array to set of bytes
@@ -1327,29 +1334,29 @@ static void exec(char *cmdline)
                 // check if the frame fits into the buffer and store it
                 if (( bigrecordingbufferpos + len + 1) < RECORDINGBUFFERSIZE)
                      { // put info about number of bytes
-                      bigrecordingbuffer[bigrecordingbufferpos] = len; 
+                      bigrecordingbuffer[bigrecordingbufferpos] = len;
                       bigrecordingbufferpos++;
-                      // next - copy current frame and increase 
+                      // next - copy current frame and increase
                       memcpy(&bigrecordingbuffer[bigrecordingbufferpos], &textbuffer, len );
                       // increase position in big recording buffer for next frame
-                      bigrecordingbufferpos = bigrecordingbufferpos + len; 
+                      bigrecordingbufferpos = bigrecordingbufferpos + len;
                       // increase counter of frames stored
                       framesinbigrecordingbuffer++;
                       out->print(F("\r\nAdded frame number "));
                       out->print(framesinbigrecordingbuffer);
-                      out->print(F("\r\n"));                  
-                    }   
-               else                  
-                   {   
+                      out->print(F("\r\n"));
+                    }
+               else
+                   {
                      out->print(F("\r\nBuffer is full. The frame does not fit.\r\n "));
                    };
-        }  
+        }
         else { out->print(F("Wrong parameters.\r\n")); };
-        // needed for ESP8266   
-        yield();      
-       
+        // needed for ESP8266
+        yield();
 
-    // Handling SHOW command         
+
+    // Handling SHOW command
        } else if (strcmp_P(command, PSTR("show")) == 0) {
          if (framesinbigrecordingbuffer>0)
         {
@@ -1357,20 +1364,20 @@ static void exec(char *cmdline)
           // rewind recording buffer position to the beginning
           bigrecordingbufferpos = 0;
           // start reading and sending frames from the buffer : FIFO
-          for (setting=1; setting<=framesinbigrecordingbuffer; setting++)  
-               { 
+          for (setting=1; setting<=framesinbigrecordingbuffer; setting++)
+               {
                  // read length of the recorded frame first from the buffer
                  len = bigrecordingbuffer[bigrecordingbufferpos];
                  if ((len<=60) and (len>0))
-                 { 
+                 {
                     // take next frame from the buffer  for replay
                     // flush textbuffer
                     for (setting2 = 0; setting2 < BUF_LENGTH; setting2++)
-                        { textbuffer[setting2] = 0; };           
+                        { textbuffer[setting2] = 0; };
                     asciitohex(&bigrecordingbuffer[bigrecordingbufferpos + 1], textbuffer,  len);
                     out->print(F("\r\nFrame "));
                     out->print(setting);
-                    out->print(F(" : "));                     
+                    out->print(F(" : "));
                     out->print((char *)textbuffer);
                     out->print(F("\r\n"));
                  };
@@ -1378,32 +1385,32 @@ static void exec(char *cmdline)
                     bigrecordingbufferpos = bigrecordingbufferpos + 1 + len;
                     if ( bigrecordingbufferpos > RECORDINGBUFFERSIZE) break;
                     // feed the watchdog
-                    ESP.wdtFeed();
-                 // 
+                    feedWatchdog();
+                 //
                };
           // rewind buffer position
           // bigrecordingbufferpos = 0;
-          out->print(F("\r\n")); 
+          out->print(F("\r\n"));
         }
          else { out->print(F("Wrong parameters.\r\n")); };
-        // needed for ESP8266   
-        yield();      
+        // needed for ESP8266
+        yield();
 
 
-    // Handling FLUSH command         
+    // Handling FLUSH command
     } else if (strcmp_P(command, PSTR("flush")) == 0) {
         // flush the recording buffer and rewind its pointers
         zeroRecordingBuffer();
         out->print(F("\r\nRecording buffer cleared.\r\n"));
-        // needed for ESP8266   
-        yield();      
-          
-       
-    // Handling ECHO command         
+        // needed for ESP8266
+        yield();
+
+
+    // Handling ECHO command
     } else if (strcmp_P(command, PSTR("echo")) == 0) {
         do_echo = atoi(cmdline);
 
-    // Handling X command         
+    // Handling X command
     // command 'x' stops jamming, receiveing, recording...
     } else if (strcmp_P(command, PSTR("x")) == 0) {
         stopActiveMode();
@@ -1411,14 +1418,14 @@ static void exec(char *cmdline)
         // needed for ESP8266
         yield();
 
-    // Handling INIT command         
+    // Handling INIT command
     // command 'init' initializes board with default settings
     } else if (strcmp_P(command, PSTR("init")) == 0) {
         // init cc1101
         cc1101initialize();
         // give feedback
         out->print(F("CC1101 initialized\r\n"));
-          
+
     } else {
         out->print(F("Error: Unknown command: "));
         out->println(command);
@@ -1522,7 +1529,7 @@ static void serviceActiveMode(void)
                 delayMicroseconds(sniffInterval);
             }
             bigrecordingbuffer[sniffCursor + n] = receivedbyte;
-            ESP.wdtFeed();
+            feedWatchdog();
         }
         out->print(F("[RXRAW] block "));
         out->print((modeActivityCount / SNIFF_CHUNK) + 1);
@@ -1556,9 +1563,9 @@ static void serviceActiveMode(void)
                 out->print(F("s | GDO0 LOW\r\n"));
             }
         } else {
-            // one timing-coherent capture: soft WDT off for the duration so the unbroken
-            // block can't trip it; the interval clamp keeps the block under the hardware WDT.
-            ESP.wdtDisable();
+            // One continuous capture preserves sample timing. Feed TWDT if loopTask
+            // is registered; the interval cap bounds the total duration.
+            feedWatchdog();
             for (int i = 0; i < RECORDINGBUFFERSIZE; i++) {
                 byte receivedbyte = 0;
                 for (int j = 7; j > -1; j--) {
@@ -1566,9 +1573,9 @@ static void serviceActiveMode(void)
                     delayMicroseconds(recrawInterval);
                 }
                 bigrecordingbuffer[i] = receivedbyte;
-                ESP.wdtFeed();
+                feedWatchdog();
             }
-            ESP.wdtEnable(5000);
+            feedWatchdog();
             modeActivityCount = RECORDINGBUFFERSIZE;
             bigrecordingbufferpos = RECORDINGBUFFERSIZE;
             out->print(F("[RECRAW] complete | 4096 bytes captured | elapsed "));
@@ -1580,18 +1587,18 @@ static void serviceActiveMode(void)
         }
     }
     else if (activeMode == MODE_PLAYRAW) {
-        // one timing-coherent replay: soft WDT off for the duration so the unbroken
-        // block can't trip it; the interval clamp keeps the block under the hardware WDT.
-        ESP.wdtDisable();
+        // One continuous replay preserves sample timing. Feed TWDT if loopTask
+        // is registered; the interval cap bounds the total duration.
+        feedWatchdog();
         for (int i = 1; i < RECORDINGBUFFERSIZE; i++) {
             byte receivedbyte = bigrecordingbuffer[i];
             for (int j = 7; j > -1; j--) {
                 digitalWrite(gdo0, bitRead(receivedbyte, j));
                 delayMicroseconds(playrawInterval);
             }
-            ESP.wdtFeed();
+            feedWatchdog();
         }
-        ESP.wdtEnable(5000);
+        feedWatchdog();
         modeActivityCount = RECORDINGBUFFERSIZE;
         out->print(F("[PLAYRAW] complete | 4096 bytes replayed | elapsed "));
         out->print(modeElapsedSeconds());
@@ -1610,7 +1617,7 @@ static void serviceActiveMode(void)
                     digitalWrite(gdo0, bitRead(bruteCode, j));
                     delayMicroseconds(bruteInterval);
                 }
-                ESP.wdtFeed();
+                feedWatchdog();
             }
         }
         modeActivityCount = bruteCode;
@@ -1663,15 +1670,15 @@ void setup() {
      Serial.begin(115200);
 
      Serial.println(F("\r\n+======================================================+"));
-     Serial.println(F("|        CYPHER CC1101 FIELD CONSOLE / ESP8266        |"));
+     Serial.println(F("|              CC1101 FIELDKIT ESP32                 |"));
      Serial.println(F("+======================================================+"));
      Serial.println(F("[BOOT] serial console online at 115200 baud"));
 
-    // Init flash-simulated EEPROM (ESP8266)
+    // Init flash-simulated EEPROM (ESP32)
      EEPROM.begin(EPROMSIZE);
 
      // seed the PRNG once for the 'jam' random payloads
-     randomSeed(analogRead(0));
+     randomSeed(esp_random());
 
      // initialize CC1101 module with preffered parameters
      cc1101initialize();
@@ -1681,12 +1688,12 @@ void setup() {
       } else {
       Serial.println(F("[RADIO] ERROR: CC1101 not detected | check SPI wiring"));
       };
-    
+
       // setup variables
      bigrecordingbufferpos = 0;
 
-     // Enable the ESP8266 software watchdog as a safety net
-     ESP.wdtEnable(5000);
+     // Arduino ESP32 cores differ in whether they register loopTask with TWDT.
+     loopTaskWatched = (esp_task_wdt_status(NULL) == ESP_OK);
 
      // bring up WiFi AP and the web control panel
      startAP();
@@ -1702,7 +1709,7 @@ void loop() {
   int i = 0;
 
    // feed the watchdog in ESP8266
-   ESP.wdtFeed();
+   feedWatchdog();
 
    // service pending HTTP requests
    server.handleClient();
@@ -1719,18 +1726,18 @@ void loop() {
         static int length = 0;
 
 
-    // handling CHAT MODE     
+    // handling CHAT MODE
     if (activeMode == MODE_CHAT)
        {
-            
+
             // clear serial port buffer index
             i = 0;
 
             // something was received over serial port put it into radio sending buffer
-            while (Serial.available() and (i<(CCBUFFERSIZE-1)) ) 
+            while (Serial.available() and (i<(CCBUFFERSIZE-1)) )
              {
 
-              // read single character from Serial port         
+              // read single character from Serial port
               ccsendingbuffer[i] = Serial.read();
 
               // also put it as ECHO back to serial port
@@ -1738,13 +1745,13 @@ void loop() {
 
               // if CR was received add also LF character and display it on Serial port
               if (ccsendingbuffer[i] == 0x0d )
-                  {  
+                  {
                     Serial.write( 0x0a );
                     i++;
                     ccsendingbuffer[i] = 0x0a;
                   }
               //
-              
+
               // increase CC1101 TX buffer position
               i++;
              };
@@ -1759,21 +1766,21 @@ void loop() {
             ELECHOUSE_cc1101.SendData((char *)ccsendingbuffer);
 
             // feed the watchdog
-            ESP.wdtFeed();
-            // needed for ESP8266   
-            yield();      
-                           
+            feedWatchdog();
+            // needed for ESP8266
+            yield();
+
        }
     // handling CLI commands processing
     else
-      {   
+      {
         int data = Serial.read();
         if (data == '\b' || data == '\177') {  // BS and DEL
             if (length) {
                 length--;
                 if (do_echo) Serial.write("\b \b");
               // feed the watchdog
-              ESP.wdtFeed();
+              feedWatchdog();
             }
         }
         else if (data == '\r' || data == '\n' ) {
@@ -1783,22 +1790,22 @@ void loop() {
             length = 0;
             if (activeMode == MODE_IDLE) Serial.print(F("\r\ncc1101> "));
             // feed the watchdog
-            ESP.wdtFeed();
+            feedWatchdog();
 
         }
         else if (length < BUF_LENGTH - 1) {
             buffer[length++] = data;
             if (do_echo) Serial.write(data);
             // feed the watchdog
-            ESP.wdtFeed();
+            feedWatchdog();
         }
-       };  
+       };
       // end of handling CLI processing
-        
+
     };
 
   /* Process RF received packets */
-   
+
    //Checks whether something has been received.
   if ((activeMode == MODE_RX || activeMode == MODE_REC || activeMode == MODE_CHAT) &&
       ELECHOUSE_cc1101.CheckReceiveFlag())
@@ -1806,9 +1813,9 @@ void loop() {
 
        //CRC Check. If "setCrc(false)" crc returns always OK!
        if (ELECHOUSE_cc1101.CheckCRC())
-          { 
+          {
             // feed the watchdog
-            ESP.wdtFeed();
+            feedWatchdog();
 
             //Get received Data and calculate length
             int len = ELECHOUSE_cc1101.ReceiveData(ccreceivingbuffer);
@@ -1821,9 +1828,9 @@ void loop() {
                 //Print received in char format.
                 Serial.print((char *) ccreceivingbuffer);
                 // feed the watchdog
-                // ESP.wdtFeed();
-                // needed for ESP8266   
-                yield();      
+                // feedWatchdog();
+                // needed for ESP8266
+                yield();
 
                };  // end of handling Chat mode
 
@@ -1835,8 +1842,8 @@ void loop() {
                    // flush textbuffer
                    for (int i = 0; i < BUF_LENGTH; i++)
                     { textbuffer[i] = 0; };
-                   
-                   //Print received packet as set of hex values directly 
+
+                   //Print received packet as set of hex values directly
                    // not to loose any data in buffer
                    // asciitohex((byte *)ccreceivingbuffer, (byte *)textbuffer,  len);
                    asciitohex(ccreceivingbuffer, textbuffer,  len);
@@ -1853,24 +1860,24 @@ void loop() {
                    // set RX  mode again
                    ELECHOUSE_cc1101.SetRx();
                    // feed the watchdog
-                   ESP.wdtFeed();
-                   // needed for ESP8266   
-                   yield();                        
-                };   // end of handling receiving mode 
+                   feedWatchdog();
+                   // needed for ESP8266
+                   yield();
+                };   // end of handling receiving mode
 
-            // Actions for RECORDING MODE               
+            // Actions for RECORDING MODE
             if ( (activeMode == MODE_REC) && (len < CCBUFFERSIZE ) )
-               { 
+               {
                 // copy the frame from receiving buffer for replay - only if it fits
-                if (( bigrecordingbufferpos + len + 1) < RECORDINGBUFFERSIZE) 
+                if (( bigrecordingbufferpos + len + 1) < RECORDINGBUFFERSIZE)
                      {
                       // put info about number of bytes
-                      bigrecordingbuffer[bigrecordingbufferpos] = len; 
+                      bigrecordingbuffer[bigrecordingbufferpos] = len;
                       bigrecordingbufferpos++;
-                      // next - copy current frame and increase 
+                      // next - copy current frame and increase
                       memcpy(&bigrecordingbuffer[bigrecordingbufferpos], ccreceivingbuffer, len );
                       // increase position in big recording buffer for next frame
-                      bigrecordingbufferpos = bigrecordingbufferpos + len; 
+                      bigrecordingbufferpos = bigrecordingbufferpos + len;
                       // increase counter of frames stored
                       framesinbigrecordingbuffer++;
                       modeActivityCount = framesinbigrecordingbuffer;
@@ -1889,11 +1896,11 @@ void loop() {
                       // set RX  mode again
                       ELECHOUSE_cc1101.SetRx();
                       // feed the watchdog
-                      ESP.wdtFeed();
-                      // needed for ESP8266   
-                      yield();                            
+                      feedWatchdog();
+                      // needed for ESP8266
+                      yield();
                      }
-                     
+
                 else {
                     Serial.print(F("[REC] buffer full | stored "));
                     Serial.print(framesinbigrecordingbuffer);
@@ -1902,13 +1909,13 @@ void loop() {
                     activeMode = MODE_IDLE;
                     Serial.print(F("\r\ncc1101> "));
                     // feed the watchdog
-                    ESP.wdtFeed();
-                    // needed for ESP8266   
-                    yield();                          
+                    feedWatchdog();
+                    // needed for ESP8266
+                    yield();
                      };
-                
-               };   // end of handling frame recording mode 
- 
+
+               };   // end of handling frame recording mode
+
           };   // end of CRC check IF
 
 
@@ -1921,7 +1928,7 @@ void loop() {
         for (i = 0; i<MAX_PAYLOAD; i++)
            { ccsendingbuffer[i] = (byte)random(255);
              // feed the watchdog
-             ESP.wdtFeed();
+             feedWatchdog();
              // needed for ESP8266
              yield();
            };
@@ -1936,9 +1943,9 @@ void loop() {
             Serial.println(F("s"));
         }
         // feed the watchdog
-        ESP.wdtFeed();
-        // needed for ESP8266   
-        yield();              
+        feedWatchdog();
+        // needed for ESP8266
+        yield();
       };
 
    // advance any active long-running mode by one slice
@@ -1946,6 +1953,6 @@ void loop() {
 
    // give control for other procedures in ESP8266
    yield();
- 
- 
+
+
 }  // end of main LOOP

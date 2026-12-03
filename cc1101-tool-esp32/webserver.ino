@@ -17,7 +17,7 @@ class StringPrint : public Print {
 static const char PAGE_INDEX[] PROGMEM = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CC1101 Control Deck</title>
+<title>CC1101 FieldKit ESP32</title>
 <style>
 :root{--bg:#07100f;--panel:#0d1917;--panel2:#11211e;--line:#203c36;
  --ink:#e7fff8;--muted:#7da098;--accent:#57efbd;--accent2:#20b889;--warn:#ffbf69;--danger:#ff6b75}
@@ -53,8 +53,8 @@ button.on{color:#03110d;background:var(--accent);border-color:var(--accent);box-
 @media(max-width:760px){.shell{padding:14px}.metrics{grid-template-columns:1fr 1fr}.grid{grid-template-columns:minmax(0,1fr)}.wide{grid-column:auto}.fields{grid-template-columns:1fr 1fr 1fr}h1{font-size:19px}.activity-top{flex-wrap:wrap}input,select{font-size:16px;min-height:42px}button{min-height:42px}.clear{min-height:28px}}
 @media(max-width:440px){header{align-items:flex-start;flex-wrap:wrap}.online{padding:6px 8px}.fields{grid-template-columns:1fr 1fr}.metric strong{font-size:15px}.sub,.card-head .hint{display:none}.cmdline{flex-direction:column}.cmdline button{width:100%}#tx{flex-basis:100%}}
 </style></head><body><div class="shell">
-<header><div><div class="eyebrow">RF field instrument</div><h1>CC1101 Control Deck</h1>
- <div class="sub">ESP8266 access point / 192.168.1.100</div></div>
+<header><div><div class="eyebrow">RF field instrument</div><h1>CC1101 FieldKit ESP32</h1>
+ <div class="sub">ESP32 access point / 192.168.1.100</div></div>
  <div class="online"><span id="dot" class="dot"></span><span id="conn">connecting</span></div></header>
 
 <div class="metrics">
@@ -154,7 +154,7 @@ setInterval(poll,1000);poll();
 static void startAP(void)
 {
     WiFi.mode(WIFI_AP);
-    WiFi.setSleepMode(WIFI_NONE_SLEEP);   // no modem sleep -> lower AP request latency
+    WiFi.setSleep(false);                // no modem sleep -> lower AP request latency
     WiFi.softAPConfig(apIP, apGateway, apSubnet);
     if (strlen(AP_PASSWORD) >= 8) WiFi.softAP(AP_SSID, AP_PASSWORD);
     else                          WiFi.softAP(AP_SSID);
