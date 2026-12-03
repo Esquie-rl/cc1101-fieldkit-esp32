@@ -154,6 +154,9 @@ static void dumpBufferHex(int start, int count);
 static bool ingestHex(char *in, byte *out, int *outlen);
 static const char* modeName(void);
 static void exec(char *cmdline);
+static void peripheralsSetup(void);
+static void peripheralsLoop(void);
+static bool peripheralCommand(const char *command, char *args);
 static void serviceActiveMode(void);
 static void stopActiveMode(void);
 static void startActiveMode(Mode mode);
@@ -620,6 +623,9 @@ static void exec(char *cmdline)
           "  getrssi                    current RSSI + LQI\r\n"
           "  init                       reset radio defaults\r\n"
           "  echo <0|1>                 terminal input echo\r\n"
+          "  peripherals                OLED/PN532 status\r\n"
+          "  nfc                        read one ISO14443A UID\r\n"
+          "  irlast | irplay            inspect / replay last IR signal\r\n"
           "  help                       show this command map\r\n"
           "\r\n  Tip: active modes print live telemetry. Send x to stop.\r\n"
           "+------------------------------------------------------+\r\n"
@@ -1426,6 +1432,8 @@ static void exec(char *cmdline)
         // give feedback
         out->print(F("CC1101 initialized\r\n"));
 
+    } else if (peripheralCommand(command, cmdline)) {
+        // Optional OLED, IR and NFC peripherals handle their own commands.
     } else {
         out->print(F("Error: Unknown command: "));
         out->println(command);
@@ -1698,6 +1706,7 @@ void setup() {
      // bring up WiFi AP and the web control panel
      startAP();
      setupWebServer();
+     peripheralsSetup();
      Serial.println(F("[READY] type help for commands or status for dashboard"));
      Serial.print(F("\r\ncc1101> "));
 }
@@ -1713,6 +1722,7 @@ void loop() {
 
    // service pending HTTP requests
    server.handleClient();
+   peripheralsLoop();
 
    // any serial input stops a running background mode (preserves old UX)
    if (activeMode == MODE_SCAN || activeMode == MODE_SNIFF || activeMode == MODE_BRUTE ||

@@ -5,6 +5,37 @@ Portage du firmware ESP8266 courant du dépôt Cypher CC1101. La console série 
 commandes que la version ESP8266. Ce dossier cible un ESP32 classique
 (ESP32-WROOM-32 / ESP32 Dev Module) ; il n'est pas configuré pour ESP32-C3,
 S2 ou S3.
+Le profil utilise une partition applicative de 3 Mo et suppose une carte avec
+au moins **4 Mo de mémoire flash**.
+
+## Périphériques optionnels
+
+Configuration utilisée dans [peripherals.ino](./peripherals.ino) pour l'écran
+OLED ELEGOO 0,96″ **SSD1306 128×64 I2C** proposé, le PN532, les modules IR et
+trois boutons. Le code détecte l'absence de l'OLED ou du PN532 au démarrage.
+
+| Module | Connexion ESP32 | Notes |
+| --- | --- | --- |
+| OLED SSD1306 | SDA GPIO21, SCL GPIO22, 3V3, GND | Adresse 0x3C ou 0x3D |
+| PN532 en mode I2C | SDA GPIO21, SCL GPIO22, IRQ GPIO35, RST GPIO32 | Adresse 0x24 ; régler les sélecteurs du module sur I2C |
+| KY-022 récepteur IR | signal GPIO34, 3V3, GND | Récepteur IR 38 kHz |
+| KY-005 émetteur IR | signal GPIO25, alimentation compatible, GND | Vérifier la tension requise par le module exact |
+| Bouton précédent | GPIO33 → GND | `INPUT_PULLUP` interne |
+| Bouton suivant | GPIO36 → GND | Résistance externe 10 kΩ vers 3V3 obligatoire |
+| Bouton OK | GPIO39 → GND | Résistance externe 10 kΩ vers 3V3 obligatoire |
+| LED 1 à 4 | GPIO13, 14, 16, 17 → résistance → LED → GND | Résistance de limitation pour chaque LED |
+
+Les GPIO34–39 de l'ESP32 classique ne fournissent pas de pull-up interne.
+Vérifier que le PN532 I2C accepte des niveaux logiques **3,3 V** avant de le
+connecter à l'ESP32 ; utiliser un convertisseur de niveau si son bus I2C est
+tiré au 5 V. L'alimentation et la masse doivent être communes.
+
+Sur l'OLED, les boutons précédent/suivant changent de page et OK lance l'action
+indiquée. Les LED signalent alimentation, CC1101 détecté, mode radio actif et
+événement NFC/IR récent. Commandes série ou Web supplémentaires : `peripherals`,
+`nfc`, `irlast`, `irplay`. Le rejeu IR utilise la dernière trame capturée en
+mémoire, sans stockage persistant. La lecture PN532 affiche seulement l'UID
+ISO14443A : aucune émulation ou écriture NFC n'est annoncée.
 
 ## Câblage
 

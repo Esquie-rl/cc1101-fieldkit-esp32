@@ -91,6 +91,11 @@ button.on{color:#03110d;background:var(--accent);border-color:var(--accent);box-
  <div class="row"><input id="tx" class="grow" placeholder="hex payload, e.g. A1B2C3"><button class="primary" onclick="cmd('tx '+v('tx'))">Transmit</button></div>
 </details>
 
+<details class="card"><summary class="card-head"><h2>NFC / Infrared</h2><span class="hint">Optional ESP32 peripherals</span></summary>
+ <div class="row"><button onclick="cmd('peripherals')">Module status</button><button onclick="cmd('nfc')">Read NFC UID</button></div>
+ <div class="row"><button onclick="cmd('irlast')">Last IR signal</button><button onclick="cmd('irplay')">Replay IR signal</button></div>
+</details>
+
 <details class="card wide" open><summary class="card-head"><h2>Command terminal</h2><span class="hint">Same command engine as USB serial</span></summary>
  <div class="console"><div class="console-bar"><span>LIVE COMMAND LOG</span><button class="clear" onclick="$('out').textContent=''">CLEAR</button></div><div id="out">[SYSTEM] control deck ready</div></div>
  <div class="cmdline"><input id="cli" placeholder="Enter any command" autocomplete="off" onkeydown="if(event.key=='Enter')run()"><button class="primary" onclick="run()">Run command</button></div>
